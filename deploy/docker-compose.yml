@@ -1,0 +1,45 @@
+# DevSign sur le VPS, à côté de TickUp, StickUp, Orbi et les autres.
+#
+# Le Caddy en place (conteneur antoinequarroz-caddy) fait le HTTPS et joint DevSign par son nom
+# (devsign:3000). Bloc à ajouter à son Caddyfile :
+#
+#   devsign.postmelo.ch {
+#       encode zstd gzip
+#       header Strict-Transport-Security "max-age=31536000"
+#       reverse_proxy devsign:3000
+#   }
+#
+# Rien ne se construit sur le VPS : l'image est construite ailleurs (linux/amd64) et chargée
+# avec docker load. Elle est nommée dans deploy/.env (DEVSIGN_IMAGE).
+#
+# ../.env doit contenir APP_URL et les trois COMPTE_* : sans eux, DevSign s'ouvrirait sans connexion.
+
+# Sans ce nom, le projet s'appellerait « deploy », comme celui de Cairn.
+name: devsign
+
+services:
+  devsign:
+    image: ${DEVSIGN_IMAGE:-devsign:latest}
+    restart: unless-stopped
+    mem_limit: 384m
+    env_file: ../.env
+    environment:
+      DATA_DIR: /data
+      TZ: Europe/Zurich
+    volumes:
+      - devsign-data:/data
+    networks:
+      default:
+      proxy:
+        aliases: [devsign]
+    # Aussi joignable depuis le VPS lui-même, pas depuis Internet.
+    ports:
+      - "${DEVSIGN_BIND:-172.17.0.1}:${DEVSIGN_PORT:-3070}:3000"
+
+volumes:
+  devsign-data:
+
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-antoinequarroz-vitrine_appnet}
