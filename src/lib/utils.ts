@@ -19,5 +19,3 @@ export function relative(iso: string) {
 
 export const uid = () => Math.random().toString(36).slice(2, 10);
 
-/** The person signed in. Fictional until the PostMelo account is plugged in. */
-export const ME = { id: "camille", name: "Camille Roux" };

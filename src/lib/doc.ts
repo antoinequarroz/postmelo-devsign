@@ -4,7 +4,9 @@
 import { product } from "./suite";
 import { uid } from "./utils";
 
-export type NodeType = "frame" | "rect" | "ellipse" | "text";
+export type NodeType = "frame" | "rect" | "ellipse" | "text" | "line" | "image";
+export const NODE_TYPES: NodeType[] = ["frame", "rect", "ellipse", "text", "line", "image"];
+export type Align = "left" | "center" | "right";
 export type Font = "sans" | "serif" | "mono";
 
 export type DNode = {
@@ -28,6 +30,12 @@ export type DNode = {
   fontSize?: number;
   font?: Font;
   weight?: number;
+  align?: Align;
+  /** A line goes from its top-left to its bottom-right corner, or the other diagonal when `flip`. */
+  flip?: boolean;
+  arrow?: boolean;
+  /** Address of an image: /api/assets/<id>. */
+  src?: string;
   /** A TickUp ticket this layer answers, "LAM-12". */
   ticket?: string;
 };
@@ -40,7 +48,10 @@ export type FileMeta = {
   author: string;
   updatedAt: string;
   ticket?: string;
-  demo?: boolean;
+  /** The first frame as an SVG picture, made by the server at each save. */
+  thumb?: string;
+  /** Goes up by one each time the layers change. */
+  rev: number;
 };
 
 export const FONT_CSS: Record<Font, string> = {
@@ -52,8 +63,9 @@ export const FONT_CSS: Record<Font, string> = {
 const BASE = { stroke: "", strokeWidth: 0, radius: 0, opacity: 100, visible: true, locked: false };
 
 export function makeNode(type: NodeType, x: number, y: number, w: number, h: number, over: Partial<DNode> = {}): DNode {
-  const names: Record<NodeType, string> = { frame: "Cadre", rect: "Rectangle", ellipse: "Ellipse", text: "Texte" };
-  const node: DNode = { ...BASE, id: uid(), type, name: names[type], x, y, w, h, fill: type === "frame" ? "#fbfaf8" : type === "text" ? "#181715" : "#d9d5cc" };
+  const names: Record<NodeType, string> = { frame: "Cadre", rect: "Rectangle", ellipse: "Ellipse", text: "Texte", line: "Ligne", image: "Image" };
+  const node: DNode = { ...BASE, id: uid(), type, name: names[type], x, y, w, h, fill: type === "frame" ? "#fbfaf8" : type === "text" ? "#181715" : type === "line" ? "" : "#d9d5cc" };
+  if (type === "line") Object.assign(node, { stroke: "#181715", strokeWidth: 2 });
   if (type === "text") Object.assign(node, { text: "Texte", fontSize: 16, font: "sans", weight: 400 });
   return { ...node, ...over };
 }
@@ -147,6 +159,14 @@ export function withChildren(nodes: DNode[], ids: string[]): string[] {
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const SVG_FONT: Record<Font, string> = { sans: "Geist, system-ui, sans-serif", serif: "'Instrument Serif', Georgia, serif", mono: "'Geist Mono', ui-monospace, monospace" };
 
+/** The two strokes of an arrow head at (x2, y2), for a line coming from (x1, y1). */
+export function arrowHead(x1: number, y1: number, x2: number, y2: number, sw: number) {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  const len = Math.max(8, sw * 4);
+  const p = (d: number) => `${x2 - len * Math.cos(a + d)},${y2 - len * Math.sin(a + d)}`;
+  return `<polyline points="${p(0.45)} ${x2},${y2} ${p(-0.45)}"/>`;
+}
+
 /** The given layers as an SVG document, cropped to `box` (their bounds by default). */
 export function toSvg(nodes: DNode[], box: Box = bounds(nodes)): string {
   const parts = nodes
@@ -155,12 +175,23 @@ export function toSvg(nodes: DNode[], box: Box = bounds(nodes)): string {
       const x = n.x - box.x;
       const y = n.y - box.y;
       const paint = `fill="${n.fill ? esc(n.fill) : "none"}"${n.stroke && n.strokeWidth ? ` stroke="${esc(n.stroke)}" stroke-width="${n.strokeWidth}"` : ""}${n.opacity < 100 ? ` opacity="${n.opacity / 100}"` : ""}`;
+      if (n.type === "line") {
+        const [y1, y2] = n.flip ? [y + n.h, y] : [y, y + n.h];
+        const sw = n.strokeWidth || 1;
+        const head = n.arrow ? arrowHead(x, y1, x + n.w, y2, sw) : "";
+        return `<g stroke="${esc(n.stroke || "#181715")}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" fill="none"${n.opacity < 100 ? ` opacity="${n.opacity / 100}"` : ""}><line x1="${x}" y1="${y1}" x2="${x + n.w}" y2="${y2}"/>${head}</g>`;
+      }
+      if (n.type === "image") {
+        const r = Math.min(n.radius, n.w / 2, n.h / 2);
+        const clip = `c${n.id}`;
+        return `<clipPath id="${clip}"><rect x="${x}" y="${y}" width="${n.w}" height="${n.h}" rx="${r}"/></clipPath><image href="${esc(n.src ?? "")}" x="${x}" y="${y}" width="${n.w}" height="${n.h}" preserveAspectRatio="xMidYMid slice" clip-path="url(#${clip})"${n.opacity < 100 ? ` opacity="${n.opacity / 100}"` : ""}/>`;
+      }
       if (n.type === "ellipse") return `<ellipse cx="${x + n.w / 2}" cy="${y + n.h / 2}" rx="${n.w / 2}" ry="${n.h / 2}" ${paint}/>`;
       if (n.type === "text") {
         const size = n.fontSize ?? 16;
         return (n.text ?? "")
           .split("\n")
-          .map((line, i) => `<text x="${x}" y="${y + size * (1 + i * 1.3)}" font-size="${size}" font-weight="${n.weight ?? 400}" font-family="${SVG_FONT[n.font ?? "sans"]}" fill="${esc(n.fill || "#181715")}"${n.opacity < 100 ? ` opacity="${n.opacity / 100}"` : ""}>${esc(line)}</text>`)
+          .map((line, i) => `<text x="${n.align === "center" ? x + n.w / 2 : n.align === "right" ? x + n.w : x}"${n.align === "center" ? ' text-anchor="middle"' : n.align === "right" ? ' text-anchor="end"' : ""} y="${y + size * (1 + i * 1.3)}" font-size="${size}" font-weight="${n.weight ?? 400}" font-family="${SVG_FONT[n.font ?? "sans"]}" fill="${esc(n.fill || "#181715")}"${n.opacity < 100 ? ` opacity="${n.opacity / 100}"` : ""}>${esc(line)}</text>`)
           .join("");
       }
       return `<rect x="${x}" y="${y}" width="${n.w}" height="${n.h}"${n.radius ? ` rx="${Math.min(n.radius, n.w / 2, n.h / 2)}"` : ""} ${paint}/>`;
@@ -223,3 +254,63 @@ export const PRESETS: { name: string; hint: string; build: (x: number, y: number
     ],
   },
 ];
+
+const num = (v: unknown, fallback: number, min = -1_000_000, max = 1_000_000) => (typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback);
+const color = (v: unknown, fallback: string) => (typeof v === "string" && (v === "" || /^#[0-9a-f]{3,8}$/i.test(v.trim())) ? v.trim() : fallback);
+const str = (v: unknown, fallback: string, max: number) => (typeof v === "string" ? v.slice(0, max) : fallback);
+
+/**
+ * One layer out of anything received (the editor, the API, Claude): unknown fields are dropped,
+ * wrong values fall back to `base` (an existing layer being changed) or to the type's defaults. Null when it has no valid type.
+ */
+export function cleanNode(input: unknown, base?: DNode): DNode | null {
+  if (!input || typeof input !== "object") return null;
+  const v = input as Record<string, unknown>;
+  const type = (base?.type ?? v.type) as NodeType;
+  if (!NODE_TYPES.includes(type)) return null;
+  const b = base ?? makeNode(type, 0, 0, type === "text" ? 160 : 100, type === "text" ? 22 : 100);
+  const node: DNode = {
+    id: base?.id ?? (typeof v.id === "string" && /^[\w-]{4,40}$/.test(v.id) ? v.id : b.id),
+    type,
+    name: str(v.name, b.name, 120) || b.name,
+    x: num(v.x, b.x),
+    y: num(v.y, b.y),
+    w: num(v.w, b.w, 0, 100_000),
+    h: num(v.h, b.h, 0, 100_000),
+    fill: color(v.fill, b.fill),
+    stroke: color(v.stroke, b.stroke),
+    strokeWidth: num(v.strokeWidth, b.strokeWidth, 0, 200),
+    radius: num(v.radius, b.radius, 0, 10_000),
+    opacity: num(v.opacity, b.opacity, 0, 100),
+    visible: typeof v.visible === "boolean" ? v.visible : b.visible,
+    locked: typeof v.locked === "boolean" ? v.locked : b.locked,
+  };
+  if (type === "text") {
+    node.text = str(v.text, b.text ?? "Texte", 20_000);
+    node.fontSize = num(v.fontSize, b.fontSize ?? 16, 1, 800);
+    node.font = v.font === "serif" || v.font === "mono" || v.font === "sans" ? v.font : (b.font ?? "sans");
+    node.weight = num(v.weight, b.weight ?? 400, 100, 900);
+    node.align = v.align === "center" || v.align === "right" || v.align === "left" ? v.align : (b.align ?? "left");
+  }
+  if (type === "line") {
+    node.flip = typeof v.flip === "boolean" ? v.flip : (b.flip ?? false);
+    node.arrow = typeof v.arrow === "boolean" ? v.arrow : (b.arrow ?? false);
+  }
+  if (type === "image") node.src = typeof v.src === "string" && /^\/api\/assets\/[\w-]+$/.test(v.src) ? v.src : (b.src ?? "");
+  const ticket = v.ticket === null ? "" : str(v.ticket, b.ticket ?? "", 24).toUpperCase();
+  if (ticket) node.ticket = ticket;
+  return node;
+}
+
+export function cleanNodes(input: unknown): DNode[] | null {
+  if (!Array.isArray(input) || input.length > 5000) return null;
+  const seen = new Set<string>();
+  const out: DNode[] = [];
+  for (const raw of input) {
+    const n = cleanNode(raw);
+    if (!n || seen.has(n.id)) continue;
+    seen.add(n.id);
+    out.push(n);
+  }
+  return out;
+}

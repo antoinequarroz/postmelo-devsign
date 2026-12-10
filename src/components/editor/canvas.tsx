@@ -1,20 +1,22 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { type Box, type DNode, FONT_CSS, makeNode, type NodeType, overlaps, inside, withChildren } from "@/lib/doc";
+import { arrowHead, type Box, bounds, type DNode, FONT_CSS, inside, makeNode, type NodeType, overlaps, withChildren } from "@/lib/doc";
+import { uid } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 
-export type Tool = "select" | "hand" | NodeType;
+export type DrawTool = Exclude<NodeType, "image">;
+export type Tool = "select" | "hand" | DrawTool;
 export type View = { x: number; y: number; zoom: number };
 
 const HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const;
 type Handle = (typeof HANDLES)[number];
 const HANDLE_CURSOR: Record<Handle, string> = { nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize", n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize" };
-const DEFAULT_SIZE: Record<NodeType, [number, number]> = { frame: [390, 760], rect: [120, 120], ellipse: [120, 120], text: [160, 22] };
+const DEFAULT_SIZE: Record<DrawTool, [number, number]> = { frame: [390, 844], rect: [120, 120], ellipse: [120, 120], text: [160, 22], line: [160, 0] };
 
 type Drag =
   | { kind: "pan"; sx: number; sy: number; vx: number; vy: number }
-  | { kind: "move"; sx: number; sy: number; start: Map<string, { x: number; y: number }>; moved: boolean; clicked: string; wasSelected: boolean }
+  | { kind: "move"; sx: number; sy: number; start: Map<string, { x: number; y: number }>; moved: boolean; clicked: string; wasSelected: boolean; box: Box; xs: number[]; ys: number[] }
   | { kind: "resize"; handle: Handle; id: string; start: Box; sx: number; sy: number; moved: boolean }
   | { kind: "create"; id: string; ox: number; oy: number }
   | { kind: "marquee"; ox: number; oy: number; frame: string | null; add: string[] };
@@ -33,6 +35,7 @@ export function Canvas({
   setView,
   setNodes,
   snapshot,
+  onDropFiles,
 }: {
   rootRef: React.RefObject<HTMLDivElement | null>;
   nodes: DNode[];
@@ -45,9 +48,12 @@ export function Canvas({
   /** Changes the layers without a step in the history: call `snapshot` first, once per gesture. */
   setNodes: (fn: (nodes: DNode[]) => DNode[]) => void;
   snapshot: () => void;
+  /** Image files dropped on the canvas, with the point of the file they were dropped at. */
+  onDropFiles: (files: File[], at: { x: number; y: number }) => void;
 }) {
   const drag = useRef<Drag | null>(null);
   const [marquee, setMarquee] = useState<Box | null>(null);
+  const [guides, setGuides] = useState<{ x?: number; y?: number }>({});
   const [editing, setEditing] = useState<string | null>(null);
   const [space, setSpace] = useState(false);
   const state = useRef({ nodes, sel, view });
@@ -97,7 +103,7 @@ export function Canvas({
   }, []);
 
   const onPointerDown = (e: React.PointerEvent) => {
-    const target = e.target as HTMLElement;
+    const target = e.target as HTMLElement | SVGElement;
     if (target.closest("[data-ui]")) return;
     // The canvas never takes the focus (see onMouseDown): a field being typed in is left by hand, which sends its value.
     if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur();
@@ -140,8 +146,23 @@ export function Canvas({
       const wasSelected = sel.includes(node.id);
       const ids = e.shiftKey ? (wasSelected ? sel.filter((id) => id !== node.id) : [...sel, node.id]) : wasSelected ? sel : [node.id];
       setSel(ids);
-      const moving = withChildren(nodes, ids).filter((id) => !nodes.find((n) => n.id === id)?.locked);
-      drag.current = { kind: "move", sx: p.x, sy: p.y, start: new Map(nodes.filter((n) => moving.includes(n.id)).map((n) => [n.id, { x: n.x, y: n.y }])), moved: false, clicked: node.id, wasSelected: wasSelected && !e.shiftKey };
+      const movingIds = withChildren(nodes, ids).filter((id) => !nodes.find((n) => n.id === id)?.locked);
+      let moving = nodes.filter((n) => movingIds.includes(n.id));
+      // What stays in place gives the lines the moving layers snap to: edges and centres.
+      const still = nodes.filter((n) => n.visible && !movingIds.includes(n.id));
+      const xs = still.flatMap((n) => [n.x, n.x + n.w / 2, n.x + n.w]);
+      const ys = still.flatMap((n) => [n.y, n.y + n.h / 2, n.y + n.h]);
+      let moved = false;
+      if (e.altKey && moving.length) {
+        // Alt + drag leaves the original in place and moves a copy.
+        const copies = moving.map((n) => ({ ...n, id: uid() }));
+        snapshot();
+        setNodes((all) => [...all, ...copies]);
+        setSel(copies.filter((_, i) => ids.includes(moving[i].id)).map((n) => n.id));
+        moving = copies;
+        moved = true;
+      }
+      drag.current = { kind: "move", sx: p.x, sy: p.y, start: new Map(moving.map((n) => [n.id, { x: n.x, y: n.y }])), moved, clicked: node.id, wasSelected: wasSelected && !e.shiftKey, box: bounds(moving), xs, ys };
       return;
     }
     drag.current = { kind: "marquee", ox: p.x, oy: p.y, frame: frameBody && node ? node.id : null, add: e.shiftKey ? sel : [] };
@@ -154,11 +175,27 @@ export function Canvas({
     if (d.kind === "pan") return setView((v) => ({ ...v, x: d.vx + e.clientX - d.sx, y: d.vy + e.clientY - d.sy }));
     const p = toWorld(e.clientX, e.clientY);
     if (d.kind === "move") {
-      const dx = round(p.x - d.sx);
-      const dy = round(p.y - d.sy);
+      let dx = p.x - d.sx;
+      let dy = p.y - d.sy;
+      const lines: { x?: number; y?: number } = {};
+      if (!e.metaKey && !e.ctrlKey) {
+        const reach = 6 / state.current.view.zoom;
+        const snap = (targets: number[], own: number[]) => {
+          let best: { delta: number; at: number } | null = null;
+          for (const o of own) for (const t of targets) if (Math.abs(t - o) <= reach && (!best || Math.abs(t - o) < Math.abs(best.delta))) best = { delta: t - o, at: t };
+          return best;
+        };
+        const sx = snap(d.xs, [d.box.x + dx, d.box.x + d.box.w / 2 + dx, d.box.x + d.box.w + dx]);
+        const sy = snap(d.ys, [d.box.y + dy, d.box.y + d.box.h / 2 + dy, d.box.y + d.box.h + dy]);
+        if (sx) (dx += sx.delta), (lines.x = sx.at);
+        if (sy) (dy += sy.delta), (lines.y = sy.at);
+      }
+      dx = round(dx);
+      dy = round(dy);
       if (!d.moved && !dx && !dy) return;
       if (!d.moved) snapshot();
       d.moved = true;
+      setGuides(lines);
       setNodes((all) => all.map((n) => (d.start.has(n.id) ? { ...n, x: d.start.get(n.id)!.x + dx, y: d.start.get(n.id)!.y + dy } : n)));
     } else if (d.kind === "resize") {
       if (!d.moved) snapshot();
@@ -176,11 +213,32 @@ export function Canvas({
         h = Math.max(1, d.start.h - dy);
         y = d.start.y + d.start.h - h;
       }
+      // Shift on a corner keeps the proportions.
+      if (e.shiftKey && d.handle.length === 2 && d.start.w && d.start.h) {
+        const ratio = d.start.w / d.start.h;
+        if (w / h > ratio) h = w / ratio;
+        else w = h * ratio;
+        if (d.handle.includes("w")) x = d.start.x + d.start.w - w;
+        if (d.handle.includes("n")) y = d.start.y + d.start.h - h;
+      }
       setNodes((all) => all.map((n) => (n.id === d.id ? { ...n, x: round(x), y: round(y), w: round(w), h: round(h) } : n)));
     } else if (d.kind === "create") {
-      const x = Math.min(d.ox, p.x);
-      const y = Math.min(d.oy, p.y);
-      setNodes((all) => all.map((n) => (n.id === d.id ? { ...n, x: round(x), y: round(y), w: round(Math.abs(p.x - d.ox)), h: round(Math.abs(p.y - d.oy)) } : n)));
+      let ex = p.x;
+      let ey = p.y;
+      const line = tool === "line";
+      // Shift: a square or a circle; for a line, flat, upright or at 45°.
+      if (e.shiftKey) {
+        const [adx, ady] = [Math.abs(ex - d.ox), Math.abs(ey - d.oy)];
+        if (line && adx > ady * 2) ey = d.oy;
+        else if (line && ady > adx * 2) ex = d.ox;
+        else {
+          const side = Math.max(adx, ady);
+          ex = d.ox + Math.sign(ex - d.ox || 1) * side;
+          ey = d.oy + Math.sign(ey - d.oy || 1) * side;
+        }
+      }
+      const flip = (ex - d.ox) * (ey - d.oy) < 0;
+      setNodes((all) => all.map((n) => (n.id === d.id ? { ...n, x: round(Math.min(d.ox, ex)), y: round(Math.min(d.oy, ey)), w: round(Math.abs(ex - d.ox)), h: round(Math.abs(ey - d.oy)), ...(line ? { flip } : {}) } : n)));
     } else {
       const box = { x: Math.min(d.ox, p.x), y: Math.min(d.oy, p.y), w: Math.abs(p.x - d.ox), h: Math.abs(p.y - d.oy) };
       setMarquee(box);
@@ -193,11 +251,12 @@ export function Canvas({
     const d = drag.current;
     drag.current = null;
     setMarquee(null);
+    setGuides({});
     if (!d) return;
     if (d.kind === "create") {
       setNodes((all) =>
         all.map((n) => {
-          if (n.id !== d.id || (n.w >= 4 && n.h >= 4)) return n;
+          if (n.id !== d.id || n.type === "image" || (n.type === "line" ? Math.hypot(n.w, n.h) >= 4 : n.w >= 4 && n.h >= 4)) return n;
           const [w, h] = DEFAULT_SIZE[n.type];
           return { ...n, w, h };
         }),
@@ -246,6 +305,13 @@ export function Canvas({
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
       onDoubleClick={onDoubleClick}
+      onDragOver={(e) => e.dataTransfer.types.includes("Files") && e.preventDefault()}
+      onDrop={(e) => {
+        const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith("image/"));
+        if (!files.length) return;
+        e.preventDefault();
+        onDropFiles(files, toWorld(e.clientX, e.clientY));
+      }}
     >
       {/* The drawing. Its colours are the designer's own, never the tokens of this app. */}
       <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.zoom})` }}>
@@ -262,10 +328,28 @@ export function Canvas({
           };
           if (n.type === "text") {
             return (
-              <div key={n.id} data-id={n.id} className="absolute whitespace-pre-wrap" style={{ ...style, color: n.fill || "transparent", fontSize: n.fontSize, fontFamily: FONT_CSS[n.font ?? "sans"], fontWeight: n.weight, lineHeight: 1.3, visibility: editing === n.id ? "hidden" : undefined }}>
+              <div key={n.id} data-id={n.id} className="absolute whitespace-pre-wrap" style={{ ...style, color: n.fill || "transparent", fontSize: n.fontSize, fontFamily: FONT_CSS[n.font ?? "sans"], fontWeight: n.weight, lineHeight: 1.3, textAlign: n.align, visibility: editing === n.id ? "hidden" : undefined }}>
                 {n.text}
               </div>
             );
+          }
+          if (n.type === "line") {
+            const [y1, y2] = n.flip ? [n.h, 0] : [0, n.h];
+            const sw = n.strokeWidth || 1;
+            return (
+              <svg key={n.id} aria-hidden className="pointer-events-none absolute overflow-visible" style={{ left: n.x, top: n.y, width: Math.max(1, n.w), height: Math.max(1, n.h), opacity: n.opacity / 100 }}>
+                <g stroke={n.stroke || "#181715"} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" fill="none">
+                  <line x1={0} y1={y1} x2={n.w} y2={y2} />
+                  {n.arrow && <g dangerouslySetInnerHTML={{ __html: arrowHead(0, y1, n.w, y2, sw) }} />}
+                </g>
+                {/* A wider, invisible stroke to grab the line with. */}
+                {!n.locked && <line data-id={n.id} x1={0} y1={y1} x2={n.w} y2={y2} stroke="transparent" strokeWidth={Math.max(sw, 12 / view.zoom)} className="pointer-events-auto" />}
+              </svg>
+            );
+          }
+          if (n.type === "image") {
+            // eslint-disable-next-line @next/next/no-img-element
+            return <img key={n.id} data-id={n.id} src={n.src} alt="" draggable={false} className="absolute object-cover" style={style} />;
           }
           return (
             <div
@@ -298,7 +382,7 @@ export function Canvas({
                 el.style.height = `${el.scrollHeight}px`;
               }}
               className="absolute resize-none overflow-hidden bg-transparent p-0 outline-none"
-              style={{ left: n.x, top: n.y, width: n.w, minHeight: n.h, color: n.fill, fontSize: n.fontSize, fontFamily: FONT_CSS[n.font ?? "sans"], fontWeight: n.weight, lineHeight: 1.3, opacity: n.opacity / 100 }}
+              style={{ left: n.x, top: n.y, width: n.w, minHeight: n.h, textAlign: n.align, color: n.fill, fontSize: n.fontSize, fontFamily: FONT_CSS[n.font ?? "sans"], fontWeight: n.weight, lineHeight: 1.3, opacity: n.opacity / 100 }}
             />
           ))}
       </div>
@@ -340,6 +424,8 @@ export function Canvas({
           </span>
         </>
       )}
+      {guides.x !== undefined && <div className="pointer-events-none absolute inset-y-0 w-px bg-accent" style={{ left: view.x + guides.x * view.zoom }} />}
+      {guides.y !== undefined && <div className="pointer-events-none absolute inset-x-0 h-px bg-accent" style={{ top: view.y + guides.y * view.zoom }} />}
       {marquee && <div className="pointer-events-none absolute border border-accent bg-accent-soft" style={screen(marquee)} />}
     </div>
   );
