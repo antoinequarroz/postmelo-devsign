@@ -1,16 +1,17 @@
 "use client";
 
-import { Circle, Download, Eye, EyeOff, Frame, Lock, LockOpen, Square, StickyNote, Type } from "lucide-react";
+import { AlignCenterHorizontal, AlignCenterVertical, AlignEndHorizontal, AlignEndVertical, AlignHorizontalDistributeCenter, AlignStartHorizontal, AlignStartVertical, AlignVerticalDistributeCenter, BringToFront, Circle, Download, Eye, EyeOff, Frame, Image as ImageIcon, Lock, LockOpen, SendToBack, Slash, Square, StickyNote, TextAlignCenter, TextAlignEnd, TextAlignStart, Type } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Empty, selectClass } from "@/components/bits";
 import { Button, Kbd } from "@/components/ui";
-import { type DNode, type FileMeta, type Font, inside, type NodeType, PRESETS } from "@/lib/doc";
+import { type Align, type DNode, type FileMeta, type Font, inside, type NodeType, PRESETS } from "@/lib/doc";
+import type { AlignHow, Format } from "./editor";
 import { PRODUCTS, product, TOKENS } from "@/lib/suite";
 import { cn } from "@/lib/utils";
 import { Color, Num, Section } from "./fields";
 
-const ICONS: Record<NodeType, typeof Frame> = { frame: Frame, rect: Square, ellipse: Circle, text: Type };
+const ICONS: Record<NodeType, typeof Frame> = { frame: Frame, rect: Square, ellipse: Circle, text: Type, line: Slash, image: ImageIcon };
 const iconButton = "press flex size-7 shrink-0 items-center justify-center rounded-md text-ink-3 outline-none hover:bg-ink/5 hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/50";
 
 /** The left panel: the layers of the file (the top one first), or the suite's components to drop in. */
@@ -120,12 +121,54 @@ const SHORTCUTS: [string, string][] = [
   ["Cadre", "F"],
   ["Rectangle", "R"],
   ["Ellipse", "O"],
+  ["Ligne", "L"],
   ["Texte", "T"],
-  ["Main", "H"],
+  ["Main", "H ou espace"],
+  ["Copier, coller", "⌘C ⌘V"],
   ["Dupliquer", "⌘D"],
-  ["Annuler", "⌘Z"],
+  ["Copier en glissant", "⌥"],
+  ["Garder les proportions", "⇧"],
+  ["Premier plan, arrière-plan", "] ["],
+  ["Annuler, rétablir", "⌘Z ⇧⌘Z"],
   ["Tout voir", "⇧1"],
 ];
+
+const FRAMES: [string, number, number][] = [
+  ["iPhone", 390, 844],
+  ["iPad", 820, 1180],
+  ["Bureau", 1440, 900],
+  ["Fenêtre Mac", 1280, 800],
+];
+
+const ALIGNS: [AlignHow, string, typeof Frame][] = [
+  ["left", "Aligner à gauche", AlignStartVertical],
+  ["center", "Centrer horizontalement", AlignCenterVertical],
+  ["right", "Aligner à droite", AlignEndVertical],
+  ["top", "Aligner en haut", AlignStartHorizontal],
+  ["middle", "Centrer verticalement", AlignCenterHorizontal],
+  ["bottom", "Aligner en bas", AlignEndHorizontal],
+  ["spread-x", "Répartir horizontalement (3 calques ou plus)", AlignHorizontalDistributeCenter],
+  ["spread-y", "Répartir verticalement (3 calques ou plus)", AlignVerticalDistributeCenter],
+];
+
+const TEXT_ALIGNS: [Align, string, typeof Frame][] = [
+  ["left", "Texte à gauche", TextAlignStart],
+  ["center", "Texte centré", TextAlignCenter],
+  ["right", "Texte à droite", TextAlignEnd],
+];
+
+function ExportButtons({ onExport, all }: { onExport: (format: Format) => void; all?: boolean }) {
+  return (
+    <div className="grid grid-cols-2 gap-1.5">
+      {(["png", "svg"] as const).map((format) => (
+        <Button key={format} size="sm" onClick={() => onExport(format)} aria-label={`${all ? "Tout exporter" : "Exporter"} en ${format.toUpperCase()}`}>
+          <Download className="size-3.5" strokeWidth={1.8} aria-hidden />
+          {format.toUpperCase()}
+        </Button>
+      ))}
+    </div>
+  );
+}
 
 /** A colour to pick in one click. The colour is the catalogue's data. */
 function Swatches({ colors, onPick }: { colors: { name: string; value: string }[]; onPick: (v: string) => void }) {
@@ -146,20 +189,24 @@ export function Inspector({
   sel,
   patch,
   onExport,
+  onAlign,
+  onReorder,
 }: {
   meta: FileMeta;
-  setMeta: (over: Partial<FileMeta>) => void;
+  setMeta: (over: Partial<Pick<FileMeta, "name" | "product" | "ticket">>) => void;
   nodes: DNode[];
   sel: string[];
   /** `key` groups quick changes of the same property (a colour being dragged) into one step of the history. */
   patch: (ids: string[], over: Partial<DNode>, key?: string) => void;
-  onExport: (ids: string[] | null) => void;
+  onExport: (ids: string[] | null, format: Format) => void;
+  onAlign: (how: AlignHow) => void;
+  onReorder: (to: "front" | "back") => void;
 }) {
   const selected = nodes.filter((n) => sel.includes(n.id));
   const p = product(meta.product);
   const palette = [{ name: `Accent ${p.name}, jour`, value: p.day }, { name: `Accent ${p.name}, nuit`, value: p.night }, ...TOKENS];
   const shell = "scroll-thin flex w-[264px] shrink-0 flex-col overflow-y-auto border-l border-line bg-bg-2/60 backdrop-blur-xl max-lg:hidden";
-  const soon = () => toast("Ce lien avec la suite n'est pas encore branché. Il arrive avec le serveur de DevSign.");
+  const soon = () => toast("L'envoi vers StickUp n'est pas encore branché.");
 
   if (!selected.length) {
     return (
@@ -187,10 +234,7 @@ export function Inspector({
           <p className="mt-2 text-[11.5px] text-ink-3">Un clic copie la valeur. Sélectionne un calque pour l&apos;appliquer.</p>
         </Section>
         <Section title="Export">
-          <Button size="sm" onClick={() => onExport(null)} className="w-full">
-            <Download className="size-3.5" strokeWidth={1.8} aria-hidden />
-            Tout exporter en SVG
-          </Button>
+          <ExportButtons all onExport={(format) => onExport(null, format)} />
         </Section>
         <Section title="Raccourcis">
           <ul className="flex flex-col gap-1.5">
@@ -209,12 +253,51 @@ export function Inspector({
   const n = selected[0];
   const ids = selected.map((x) => x.id);
   const texts = selected.filter((x) => x.type === "text");
-  const boxes = selected.filter((x) => x.type === "rect" || x.type === "frame");
+  const lines = selected.filter((x) => x.type === "line");
+  const boxes = selected.filter((x) => x.type === "rect" || x.type === "frame" || x.type === "image");
+  const frame = selected.length === 1 && n.type === "frame";
+  const painted = selected.filter((x) => x.type !== "line" && x.type !== "image");
+  const outlined = selected.filter((x) => x.type !== "text" && x.type !== "image");
   const set = (over: Partial<DNode>, key?: string) => patch(ids, over, key);
 
   return (
     <aside aria-label="Propriétés du calque" className={shell}>
-      <Section title={selected.length > 1 ? `${selected.length} calques` : n.name}>
+      <div className="flex items-center gap-0.5 border-b border-line px-2 py-1.5">
+        {ALIGNS.slice(0, 6).map(([how, label, Icon]) => (
+          <button key={how} type="button" onClick={() => onAlign(how)} aria-label={label} title={label} className={iconButton}>
+            <Icon className="size-3.5" strokeWidth={1.8} aria-hidden />
+          </button>
+        ))}
+        <span className="flex-1" />
+        {ALIGNS.slice(6).map(([how, label, Icon]) => (
+          <button key={how} type="button" onClick={() => onAlign(how)} disabled={selected.length < 3} aria-label={label} title={label} className={cn(iconButton, "disabled:pointer-events-none disabled:opacity-30")}>
+            <Icon className="size-3.5" strokeWidth={1.8} aria-hidden />
+          </button>
+        ))}
+      </div>
+      <Section
+        title={selected.length > 1 ? `${selected.length} calques` : n.name}
+        action={
+          <span className="flex">
+            <button type="button" onClick={() => onReorder("front")} aria-label="Mettre au premier plan" title="Premier plan ( ] )" className={iconButton}>
+              <BringToFront className="size-3.5" strokeWidth={1.8} aria-hidden />
+            </button>
+            <button type="button" onClick={() => onReorder("back")} aria-label="Mettre à l'arrière-plan" title="Arrière-plan ( [ )" className={iconButton}>
+              <SendToBack className="size-3.5" strokeWidth={1.8} aria-hidden />
+            </button>
+          </span>
+        }
+      >
+        {frame && (
+          <select aria-label="Taille d'écran" value="" onChange={(e) => e.target.value && set({ w: Number(e.target.value.split("x")[0]), h: Number(e.target.value.split("x")[1]) })} className={cn(selectClass, "mb-2 w-full")}>
+            <option value="">Taille d&apos;écran…</option>
+            {FRAMES.map(([label, w, h]) => (
+              <option key={label} value={`${w}x${h}`}>
+                {label} · {w} × {h}
+              </option>
+            ))}
+          </select>
+        )}
         {selected.length === 1 && (
           <div className="mb-2 grid grid-cols-2 gap-1.5">
             <Num label="X" title="Position horizontale" value={n.x} onCommit={(v) => set({ x: v })} />
@@ -229,23 +312,36 @@ export function Inspector({
         </div>
       </Section>
 
-      <Section title={texts.length === selected.length ? "Couleur du texte" : "Remplissage"}>
-        <Color title="Remplissage" value={n.fill} onChange={(v) => set({ fill: v }, "fill")} />
-        <div className="mt-2.5">
-          <Swatches colors={palette} onPick={(v) => set({ fill: v })} />
-        </div>
-      </Section>
+      {painted.length > 0 && (
+        <Section title={texts.length === painted.length ? "Couleur du texte" : "Remplissage"}>
+          <Color title="Remplissage" value={painted[0].fill} onChange={(v) => patch(painted.map((x) => x.id), { fill: v }, "fill")} />
+          <div className="mt-2.5">
+            <Swatches colors={palette} onPick={(v) => patch(painted.map((x) => x.id), { fill: v })} />
+          </div>
+        </Section>
+      )}
 
-      {texts.length < selected.length && (
-        <Section title="Contour">
+      {outlined.length > 0 && (
+        <Section title={lines.length === outlined.length ? "Trait" : "Contour"}>
           <div className="flex items-center gap-1.5">
             <div className="min-w-0 flex-1">
-              <Color title="Contour" value={n.stroke} onChange={(v) => set({ stroke: v, strokeWidth: v ? n.strokeWidth || 1 : 0 }, "stroke")} />
+              <Color title="Contour" value={outlined[0].stroke} onChange={(v) => patch(outlined.map((x) => x.id), { stroke: v, strokeWidth: v ? outlined[0].strokeWidth || 1 : 0 }, "stroke")} />
             </div>
             <div className="w-16">
-              <Num label="" title="Épaisseur du contour" value={n.strokeWidth} min={0} max={100} onCommit={(v) => set({ strokeWidth: v, stroke: n.stroke || "#181715" })} />
+              <Num label="" title="Épaisseur" value={outlined[0].strokeWidth} min={0} max={100} onCommit={(v) => patch(outlined.map((x) => x.id), { strokeWidth: v, stroke: outlined[0].stroke || "#181715" })} />
             </div>
           </div>
+          {lines.length > 0 && (
+            <>
+              <div className="mt-2.5">
+                <Swatches colors={palette} onPick={(v) => patch(lines.map((x) => x.id), { stroke: v })} />
+              </div>
+              <label className="mt-2.5 flex items-center gap-2 text-[12.5px] text-ink-2">
+                <input type="checkbox" checked={!!lines[0].arrow} onChange={(e) => patch(lines.map((x) => x.id), { arrow: e.target.checked })} className="size-3.5 accent-[var(--accent)]" />
+                Pointe de flèche
+              </label>
+            </>
+          )}
         </Section>
       )}
 
@@ -264,6 +360,13 @@ export function Inspector({
               <option value={600}>Demi-gras</option>
             </select>
           </div>
+          <div role="radiogroup" aria-label="Alignement du texte" className="mt-1.5 flex gap-0.5">
+            {TEXT_ALIGNS.map(([value, label, Icon]) => (
+              <button key={value} type="button" role="radio" aria-checked={(texts[0].align ?? "left") === value} aria-label={label} title={label} onClick={() => patch(texts.map((x) => x.id), { align: value })} className={cn(iconButton, (texts[0].align ?? "left") === value && "bg-accent-soft text-accent")}>
+                <Icon className="size-3.5" strokeWidth={1.8} aria-hidden />
+              </button>
+            ))}
+          </div>
         </Section>
       )}
 
@@ -281,10 +384,7 @@ export function Inspector({
       </Section>
 
       <Section title="Export">
-        <Button size="sm" onClick={() => onExport(ids)} className="w-full">
-          <Download className="size-3.5" strokeWidth={1.8} aria-hidden />
-          Exporter en SVG
-        </Button>
+        <ExportButtons onExport={(format) => onExport(ids, format)} />
       </Section>
     </aside>
   );

@@ -5,11 +5,13 @@ import { Nav } from "@/components/nav";
 import { SuiteMenu } from "@/components/suite-menu";
 import { Avatar } from "@/components/ui";
 import { suiteApps } from "@/lib/suite";
-import { ME } from "@/lib/utils";
+import { accountSignIn, requireUser } from "@/server/auth";
+import { LogOut } from "lucide-react";
 
 export const dynamic = "force-dynamic";
 
-export default function AppLayout({ children }: { children: React.ReactNode }) {
+export default async function AppLayout({ children }: { children: React.ReactNode }) {
+  const me = await requireUser();
   const suite = suiteApps(process.env, "devsign");
   return (
     <div className="flex min-h-dvh max-md:flex-col">
@@ -28,8 +30,15 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           <Nav />
         </Suspense>
         <div className="flex items-center gap-2.5 border-t border-line px-1.5 pt-3 max-md:hidden">
-          <Avatar id={ME.id} name={ME.name} size="md" />
-          <span className="truncate text-[13px]">{ME.name}</span>
+          <Avatar id={me.id} name={me.name} size="md" />
+          <span className="min-w-0 flex-1 truncate text-[13px]">{me.name}</span>
+          {accountSignIn() && (
+            <form action="/api/auth/logout" method="post">
+              <button type="submit" aria-label="Se déconnecter" title="Se déconnecter" className="press flex size-8 items-center justify-center rounded-lg text-ink-3 outline-none hover:bg-ink/5 hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/50">
+                <LogOut className="size-4" strokeWidth={1.8} aria-hidden />
+              </button>
+            </form>
+          )}
         </div>
       </aside>
       <main className="min-w-0 flex-1">{children}</main>
